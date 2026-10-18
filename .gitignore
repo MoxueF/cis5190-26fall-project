@@ -1,0 +1,44 @@
+# Python caches and compiled files
+__pycache__/
+*.py[codz]
+*$py.class
+
+# Virtual environments and local credentials
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+.pypirc
+.streamlit/secrets.toml
+
+# Build and test outputs
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Notebook checkpoints (not the notebooks themselves)
+.ipynb_checkpoints/
+
+# Local datasets, trained models, and run outputs
+/data/
+/datasets/
+/checkpoints/
+/outputs/
+/runs/
+*.pt
+*.pth
+*.ckpt
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
