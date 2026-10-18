@@ -1,0 +1,13 @@
+# Use Python 3.12, matching the verified development environment.
+# Install with: python -m pip install -r requirements.txt
+# Direct dependencies are pinned; pip resolves their transitive dependencies.
+
+# Data processing, scientific computing, and baseline models
+numpy==2.5.4
+pandas==3.0.6
+scipy==1.18.1
+matplotlib==3.11.2
+scikit-learn==1.9.1
+
+# Notebook support
+ipykernel==7.4.0
