@@ -9,5 +9,11 @@ scipy==1.18.1
 matplotlib==3.11.2
 scikit-learn==1.9.1
 
+# Image loading and neural networks
+pillow==13.0.0
+# Base versions accept matching +cu128 and +cpu builds.
+torch==2.9.1
+torchvision==0.24.1
+
 # Notebook support
 ipykernel==7.4.0

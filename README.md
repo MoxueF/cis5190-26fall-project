@@ -1,62 +1,51 @@
 # CIS 5190 Final Project
 
-## Project Overview
+Project A: Image2GPS — predict latitude and longitude from campus photos.
 
-## Development Setup
+## Setup
 
-Prerequisites: Git and Python 3.12 with `venv` support.
+Use Python 3.12. Run from the repository root; reuse `.venv` if it already exists.
 
-### 1. Clone
+**1. Create and activate the environment**
 
-```bash
-git clone https://github.com/MoxueF/cis5190-26fall-project.git
-cd cis5190-26fall-project
-```
-
-### 2. Create and activate the environment
-
-**Windows PowerShell**
+**Windows (PowerShell)**
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-**macOS / Linux (bash or zsh)**
+**Linux / macOS**
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 ```
 
-### 3. Install dependencies
+**2. Install all dependencies**
+
+`requirements.txt` includes NumPy, pandas, SciPy, Matplotlib, scikit-learn, Pillow, PyTorch, torchvision, and ipykernel (notebook support).
+
+Choose one command below; each installs the complete dependency list.
 
 ```bash
-python -m pip install --upgrade pip
+# Windows / Linux: NVIDIA GPU with a CUDA 12.8-compatible driver
+python -m pip install -r requirements.txt torch==2.9.1+cu128 torchvision==0.24.1+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
+
+# Windows / Linux: CPU only
+python -m pip install -r requirements.txt torch==2.9.1+cpu torchvision==0.24.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+
+# macOS
 python -m pip install -r requirements.txt
 ```
 
-### 4. Verify
+## Verify
 
 ```bash
-python -c "import sys; print(sys.executable); assert sys.prefix != sys.base_prefix"
 python -m pip check
-python -c "import numpy, pandas, scipy, matplotlib, sklearn, ipykernel; print('All imports passed!')"
+python -c "import numpy, pandas, scipy, matplotlib, sklearn, PIL, torch, torchvision, ipykernel; print('All imports passed')"
+python -c "import torch, torchvision; print('PyTorch:', torch.__version__); print('torchvision:', torchvision.__version__); print('CUDA:', torch.cuda.is_available()); print('MPS:', torch.backends.mps.is_available())"
 ```
 
-### 5. Select the project interpreter
-
-Set the development environment's Python interpreter to:
-
-- Windows: `.venv\Scripts\python.exe`
-- macOS / Linux: `.venv/bin/python`
-
-Configure Ruff integration to use the rules in `pyproject.toml`.
-
-### Environment maintenance
-
-- Reactivate `.venv` when opening a new terminal; reuse the existing environment.
-- Record direct dependency changes in `requirements.txt`.
-- Synchronize dependencies with `python -m pip install -r requirements.txt`.
-- Check dependency compatibility with `python -m pip check`.
-- Exit the environment with `deactivate`.
+CUDA is for NVIDIA GPUs; MPS is for supported Macs. CPU use requires neither.
+In VS Code, select this repository's `.venv` interpreter. Do not commit `.venv`.
