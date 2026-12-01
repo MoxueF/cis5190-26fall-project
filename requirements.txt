@@ -11,6 +11,7 @@ scikit-learn==1.9.1
 
 # Image loading and neural networks
 pillow==13.0.0
+pillow-heif==1.8.1
 # Base versions accept matching +cu128 and +cpu builds.
 torch==2.9.1
 torchvision==0.24.1
