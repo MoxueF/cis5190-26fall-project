@@ -1,0 +1,180 @@
+"""Fine-tune the final DINOv2 block, normalization and SALAD on 224px views."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import torch
+
+if __package__:
+    from .model import Model, load_encoder
+    from .preprocess import load_samples, training_batches, view_count
+    from .train import ROOT, fit_head
+else:
+    from model import Model, load_encoder
+    from preprocess import load_samples, training_batches, view_count
+    from train import ROOT, fit_head
+
+MANIFEST = ROOT / "data/train.csv"
+OUT = ROOT / "outputs/contrastive_48"
+# SHA-256 of the original header and 583 rows, normalized to LF.
+MANIFEST_SHA256 = "1d4dff24b23a100169499931fc3436b9057868e92bc759946c9c9f1c43279c81"
+
+
+def reference_samples(manifest):
+    lines = manifest.read_bytes().splitlines()[:584]
+    digest = hashlib.sha256(b"\n".join(lines) + b"\n").hexdigest()
+    if digest != MANIFEST_SHA256:
+        raise ValueError("Expected the original 84-panorama manifest in its training order")
+    samples = load_samples(manifest)[:583]
+    if len(samples) != 583 or sum(view_count(s) for s in samples) != 4531:
+        raise ValueError("Expected 84 panoramas and 499 phone photos")
+    return samples
+
+
+def fingerprint(samples):
+    digest = hashlib.sha256(MANIFEST_SHA256.encode())
+    for sample in samples:
+        stat = sample.image_path.stat()
+        digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+@torch.no_grad()
+def prepare(out, device, manifest):
+    samples = reference_samples(manifest)
+    signature = fingerprint(samples)
+    counts = [view_count(s) for s in samples]
+    net = Model(encoder=load_encoder()).to(device)
+    tokens = torch.empty(sum(counts), 257, 768)
+    offset = 0
+
+    def capture(module, args):
+        tokens[offset:offset + len(args[0])].copy_(args[0])
+
+    hook = net.encoder.backbone["model"].blocks[-1].register_forward_pre_hook(capture)
+    features, gps = [], []
+    try:
+        for pixels, labels in training_batches(samples, 8):
+            features.append(net.encode(pixels).cpu())
+            gps.append(labels)
+            offset += len(labels)
+            if offset % 400 == 0 or offset == len(tokens):
+                print("Training views", offset, "/", len(tokens), flush=True)
+    finally:
+        hook.remove()
+    if offset != len(tokens) or fingerprint(samples) != signature:
+        raise RuntimeError("Training data changed during extraction")
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(tokens=tokens, features=torch.cat(features), gps=torch.cat(gps),
+                    counts=counts, signature=signature), out / "train_cache.pt")
+
+
+def mine(features, gps, counts):
+    """Match nearby views of different originals and mine distant look-alikes."""
+    source = torch.arange(len(counts)).repeat_interleave(torch.tensor(counts))
+    scale = torch.stack((gps.new_tensor(1), gps[:, 0].mean().deg2rad().cos()))
+    xy = (gps - gps.mean(0)).deg2rad() * 6_371_000 * scale
+    triplets = []
+    for anchors in torch.arange(len(features)).split(512):
+        distances = torch.cdist(xy[anchors], xy)
+        near = (distances <= 15) & (source[anchors, None] != source)
+        far = distances >= 40
+        similarity = features[anchors] @ features.T
+        score, pos = similarity.masked_fill(~near, -torch.inf).max(1)
+        neg = similarity.masked_fill(~far, -torch.inf).argmax(1)
+        valid = (score >= 0.20) & far.any(1)
+        triplets.append(torch.stack((anchors, pos, neg), dim=1)[valid])
+    return torch.cat(triplets)
+
+
+def metric_loss(a, p, n):
+    """Double-margin contrastive loss for normalized descriptors."""
+    pull = (0.55 - (a * p).sum(1)).relu()
+    push = ((a * n).sum(1) - 0.25).relu()
+    return pull + push
+
+
+def finetune(out, device, epochs, batch_size, manifest):
+    torch.manual_seed(5190)
+    data = torch.load(out / "train_cache.pt", weights_only=True, mmap=True)
+    samples = reference_samples(manifest)
+    counts = [view_count(s) for s in samples]
+    if data["signature"] != fingerprint(samples) or data["counts"] != counts:
+        raise ValueError("Training data changed. Run --prepare again.")
+    tokens, frozen, gps = data["tokens"], data["features"], data["gps"]
+    net = Model(encoder=load_encoder()).to(device)
+    dino = net.encoder.backbone["model"]
+    # Keep SALAD dropout off so each triplet uses the same metric as inference.
+    tail = torch.nn.Sequential(dino.blocks[-1], dino.norm, net.encoder.aggregator)
+    tail.requires_grad_(True).eval()
+    optimizer = torch.optim.AdamW([
+        {"params": tail[:2].parameters(), "lr": 2e-6},
+        {"params": tail[2].parameters(), "lr": 2e-5},
+    ], weight_decay=0.01)
+
+    @torch.no_grad()
+    def describe():
+        return torch.cat([tail(x.to(device)).cpu() for x in tokens.split(8)])
+
+    with torch.no_grad():
+        torch.testing.assert_close(tail(tokens[:8].to(device)).cpu(), frozen[:8])
+    features = frozen
+    history = []
+    for epoch in range(epochs):
+        triples = mine(features, gps, counts)
+        if not len(triples):
+            raise ValueError("No valid training triplets")
+        order = torch.randperm(len(triples))
+        total_loss = active = 0
+        print("Epoch", epoch + 1, "triplets", len(triples), flush=True)
+        for step, batch in enumerate(triples[order].split(batch_size), start=1):
+            ids = batch.T.reshape(-1)
+            optimizer.zero_grad(set_to_none=True)
+            z = tail(tokens[ids].to(device))
+            a, p, n = z.chunk(3)
+            hinge = metric_loss(a, p, n)
+            drift = (z - frozen[ids].to(device)).square().sum(1).mean()
+            loss = hinge.mean() + 0.10 * drift
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(tail.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+            total_loss += loss.item() * len(batch)
+            active += (hinge > 0).sum().item()
+            if step % 50 == 0:
+                seen = min(step * batch_size, len(triples))
+                print("Step", step, "loss", total_loss / seen, flush=True)
+        features = describe()
+        stats = dict(epoch=epoch + 1, triplets=len(triples), active=active,
+                     loss=total_loss / len(triples),
+                     mean_cosine_to_frozen=(features * frozen).sum(1).mean().item())
+        history.append(stats)
+        print(stats, flush=True)
+
+    state = net.cpu().state_dict()
+    state.update(fit_head(features, gps, counts))
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save(state, out / "model.pth")
+    (out / "training.json").write_text(json.dumps(dict(
+        objective="contrastive", seed=5190, batch_size=batch_size, training_signature=data["signature"],
+        yaw_count=16, views=len(features), history=history), indent=2))
+    print("Saved", out / "model.pth", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=16)
+    args = parser.parse_args()
+    if min(args.epochs, args.batch_size) < 1:
+        parser.error("Epochs and batch size must be positive")
+    torch.set_num_threads(6)
+    if args.prepare:
+        prepare(args.out, args.device, args.manifest)
+    else:
+        finetune(args.out, args.device, args.epochs, args.batch_size, args.manifest)

@@ -50,6 +50,42 @@ python -c "import torch, torchvision; print('PyTorch:', torch.__version__); prin
 CUDA is for NVIDIA GPUs; MPS is for supported Macs. CPU use requires neither.
 In VS Code, select this repository's `.venv` interpreter. Do not commit `.venv`.
 
+## 518px hybrid submission
+
+The best submission averaged **12.068 m** on `img_val` (120 images, 74.13 s
+of inference). Its input is a 224 × 224 RGB image. The model upsamples it
+to 518 × 518 and uses the native 37 × 37 DINOv2 patch grid. SALAD produces
+one 8,448-dimensional descriptor per view.
+
+The reference bank contains 84 panoramas with 48 views each and 499 phone
+photos. Each source contributes its best cosine match once. The model
+averages two coordinate estimates with equal weight. One uses the strongest
+40 m neighborhood among the top 20 matches. The other uses the five most
+similar photos. Both use similarity-weighted coordinates.
+
+### Rebuild from local inputs
+
+Use the same pretrained checkpoint and training data layout as the baseline
+below. The first 583 records of `data/train.csv` must match the original
+training manifest. The scripts check its digest and exclude later additions.
+The training cache requires about 3.5 GiB. Run from the repository root.
+
+```bash
+python -m scripts.finetune --prepare
+python -m scripts.finetune
+python -m scripts.build_submission
+```
+
+The first two commands cache 224px features and fine-tune the last DINOv2
+block, final normalization and SALAD for two epochs. If you already have
+the matching `outputs/contrastive_48/model.pth`, run only the last command.
+It encodes the training images at 518px and writes `submission/model.pth`.
+Use that file together with `submission/model.py` and
+`submission/preprocess.py`. Data, caches and model weights stay local.
+
+Run `python -m unittest discover -s tests` to check the code. The original
+224px KRR baseline remains available through `scripts/train.py`.
+
 ## Joint training
 
 Run all commands from the repo root.
