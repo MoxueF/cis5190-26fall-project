@@ -70,7 +70,7 @@ Run all commands from the repo root.
    python scripts/train.py
    ```
 
-During training, each panorama is split into 48 views on the fly, while each phone photo is used as a single view. Weights are balanced so every original image counts equally. The DINOv2 + SALAD backbone stays frozen—only the GPS prediction head is trained—and the final model is saved to `outputs/joint/model.pth`.
+Training uses 16 evenly spaced horizontal directions at three pitch angles per panorama (48 views). Use `--yaw-count` to change the horizontal sampling density. Each phone photo contributes one view. The regression divides each original's weight across its views, so every original has equal total weight. The DINOv2 + SALAD backbone stays frozen. Training fits the GPS prediction head and saves the model to `outputs/joint/model.pth`.
 
 ## Data tools
 

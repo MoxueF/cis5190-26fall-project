@@ -70,13 +70,16 @@ def load_samples(manifest: Path) -> list[Sample]:
     return samples
 
 
-def view_count(sample: Sample) -> int:
-    return len(YAW_ANGLES) * len(PITCH_ANGLES) if sample.image_type == "panorama" else 1
+def view_count(sample: Sample, yaw_count: int = len(YAW_ANGLES)) -> int:
+    if yaw_count < 1:
+        raise ValueError("yaw_count must be positive")
+    return yaw_count * len(PITCH_ANGLES) if sample.image_type == "panorama" else 1
 
 
 @lru_cache(maxsize=2)
 def _projection_maps(
     source_size: tuple[int, int],
+    yaw_count: int = len(YAW_ANGLES),
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     width, height = PORTRAIT_SIZE
     half_width = np.tan(np.deg2rad(HORIZONTAL_FOV) / 2)
@@ -88,7 +91,7 @@ def _projection_maps(
 
     source_width, source_height = source_size
     maps = []
-    for yaw in np.deg2rad(YAW_ANGLES):
+    for yaw in np.deg2rad(np.arange(yaw_count) * (360.0 / yaw_count)):
         cy, sy = np.cos(yaw), np.sin(yaw)
         yaw_rotation = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
         for pitch in np.deg2rad(PITCH_ANGLES):
@@ -119,7 +122,7 @@ def _sample_bilinear(pixels: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.nda
     return np.rint(upper * (1 - wy) + lower * wy).clip(0, 255).astype(np.uint8)
 
 
-def _views(sample: Sample) -> Iterator[np.ndarray]:
+def _views(sample: Sample, yaw_count: int = len(YAW_ANGLES)) -> Iterator[np.ndarray]:
     with Image.open(sample.image_path) as raw:
         if sample.image_type == "photo":
             rgb = ImageOps.exif_transpose(raw).convert("RGB")
@@ -132,7 +135,7 @@ def _views(sample: Sample) -> Iterator[np.ndarray]:
         width, height = raw.size
         raw.draft("RGB", (width // 8, height // 8))
         pixels = np.asarray(raw.convert("RGB"))
-    for u, v in _projection_maps((pixels.shape[1], pixels.shape[0])):
+    for u, v in _projection_maps((pixels.shape[1], pixels.shape[0]), yaw_count):
         portrait = Image.fromarray(_sample_bilinear(pixels, u, v))
         yield np.asarray(portrait.resize(IMAGE_SIZE, Image.Resampling.BICUBIC))
 
@@ -143,13 +146,15 @@ def _batch(images, coordinates) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def training_batches(
-    samples: Sequence[Sample], batch_size: int
+    samples: Sequence[Sample], batch_size: int, yaw_count: int = len(YAW_ANGLES)
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     if batch_size < 1:
         raise ValueError("Batch size must be positive")
+    if yaw_count < 1:
+        raise ValueError("yaw_count must be positive")
     images, coordinates = [], []
     for sample in samples:
-        for view in _views(sample):
+        for view in _views(sample, yaw_count):
             images.append(view)
             coordinates.append((sample.latitude, sample.longitude))
             if len(images) == batch_size:

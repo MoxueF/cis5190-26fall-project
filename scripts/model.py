@@ -158,7 +158,9 @@ class Model(nn.Module):
             checkpoint = Path(__file__).with_name("model.pth")
             if weights_path is not None and Path(weights_path).is_file():
                 checkpoint = Path(weights_path)
-            count = 3571
+            if not checkpoint.is_file():
+                checkpoint = Path(__file__).resolve().parents[1] / "outputs/joint/model.pth"
+            count = 4531  # 84 panoramas x 48 views + 499 photos in the current run
             if checkpoint.is_file():
                 metadata = torch.load(
                     checkpoint, map_location="meta", mmap=True, weights_only=True

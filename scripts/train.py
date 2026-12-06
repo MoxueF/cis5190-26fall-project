@@ -14,6 +14,7 @@ else:
     from preprocess import load_samples, training_batches, view_count
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_YAW_COUNT = 16
 
 
 def fit_head(
@@ -70,7 +71,14 @@ def fit_head(
 
 
 @torch.inference_mode()
-def train(manifest: Path, weights: Path, output: Path, device: str, batch_size: int):
+def train(
+    manifest: Path,
+    weights: Path,
+    output: Path,
+    device: str,
+    batch_size: int,
+    yaw_count: int = DEFAULT_YAW_COUNT,
+):
     if batch_size < 1:
         raise ValueError("Batch size must be positive")
     samples = load_samples(manifest)
@@ -80,7 +88,7 @@ def train(manifest: Path, weights: Path, output: Path, device: str, batch_size: 
         *(s.image_path for s in samples),
     }:
         raise ValueError("Model output must be separate from training inputs")
-    counts = [view_count(sample) for sample in samples]
+    counts = [view_count(sample, yaw_count) for sample in samples]
     total = sum(counts)
     features = torch.empty(total, FEATURE_DIM, dtype=torch.float32)
     gps = torch.empty(total, 2, dtype=torch.float64)
@@ -90,7 +98,7 @@ def train(manifest: Path, weights: Path, output: Path, device: str, batch_size: 
         f"Training on {len(samples)} originals ({total} views), using {device}.",
         flush=True,
     )
-    for pixels, labels in training_batches(samples, batch_size):
+    for pixels, labels in training_batches(samples, batch_size, yaw_count):
         end = offset + len(pixels)
         features[offset:end].copy_(model.encode(pixels))
         gps[offset:end].copy_(labels)
@@ -126,10 +134,18 @@ def main():
         default="cuda" if torch.cuda.is_available() else "cpu",
     )
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument(
+        "--yaw-count",
+        type=int,
+        default=DEFAULT_YAW_COUNT,
+        help="Horizontal directions per panorama (default 16).",
+    )
     args = parser.parse_args()
     torch.set_num_threads(min(torch.get_num_threads(), 6))
     torch.set_float32_matmul_precision("highest")
-    train(args.manifest, args.weights, args.output, args.device, args.batch_size)
+    train(
+        args.manifest, args.weights, args.output, args.device, args.batch_size, args.yaw_count
+    )
 
 
 if __name__ == "__main__":

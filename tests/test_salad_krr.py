@@ -11,7 +11,7 @@ from torch import nn
 
 from scripts.model import FEATURE_DIM, Model
 from scripts.preprocess import COLUMNS, load_samples, training_batches, view_count
-from scripts.train import fit_head
+from scripts.train import DEFAULT_YAW_COUNT, fit_head
 
 
 class JointTrainingTests(unittest.TestCase):
@@ -95,6 +95,22 @@ class TrainingDataTests(unittest.TestCase):
         torch.testing.assert_close(
             labels, expected[[0] + [1] * 48 + [2]], atol=0, rtol=0
         )
+
+    def test_default_panorama_sampling_keeps_equal_total_weight(self):
+        self.write_manifest(self.rows)
+        samples = load_samples(self.manifest)
+        counts = [view_count(sample, DEFAULT_YAW_COUNT) for sample in samples]
+        self.assertEqual(counts, [1, 48, 1])
+        with patch("scripts.preprocess.PANORAMA_SIZES", {(128, 64)}):
+            batches = list(training_batches(samples, 8, DEFAULT_YAW_COUNT))
+        gps = torch.cat([labels for _, labels in batches])
+        self.assertEqual(len(gps), sum(counts))
+        # With orthogonal descriptors each fitted mass is 1 / (1 + ridge / weight).
+        state = fit_head(torch.eye(len(gps)), gps, counts)
+        mass = state["coefficients"][:, 2]
+        weights = mass / (1 - mass)
+        totals = torch.stack([w.sum() for w in weights.split(counts)])
+        torch.testing.assert_close(totals, totals.mean().expand_as(totals))
 
     def test_missing_contributor_is_rejected(self):
         self.write_manifest(self.rows[:-1])
