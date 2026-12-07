@@ -18,26 +18,33 @@ else:
 
 MANIFEST = ROOT / "data/train.csv"
 OUT = ROOT / "outputs/contrastive_48"
-# SHA-256 of the original header and 583 rows, normalized to LF.
-MANIFEST_SHA256 = "1d4dff24b23a100169499931fc3436b9057868e92bc759946c9c9f1c43279c81"
 
 
 def reference_samples(manifest):
-    lines = manifest.read_bytes().splitlines()[:584]
-    digest = hashlib.sha256(b"\n".join(lines) + b"\n").hexdigest()
-    if digest != MANIFEST_SHA256:
-        raise ValueError("Expected the original 84-panorama manifest in its training order")
-    samples = load_samples(manifest)[:583]
-    if len(samples) != 583 or sum(view_count(s) for s in samples) != 4531:
-        raise ValueError("Expected 84 panoramas and 499 phone photos")
+    """Load all validated source images listed in the supplied manifest."""
+    samples = load_samples(manifest)
+    if not samples:
+        raise ValueError(f"No training samples found in {manifest}")
     return samples
 
 
 def fingerprint(samples):
-    digest = hashlib.sha256(MANIFEST_SHA256.encode())
+    """Fingerprint ordered manifest records and their source files."""
+    digest = hashlib.sha256()
     for sample in samples:
         stat = sample.image_path.stat()
-        digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+        record = (
+            sample.contributor,
+            sample.image_path.as_posix(),
+            sample.image_type,
+            sample.latitude,
+            sample.longitude,
+            stat.st_size,
+            stat.st_mtime_ns,
+        )
+        serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        digest.update(serialized.encode())
+        digest.update(b"\n")
     return digest.hexdigest()
 
 
@@ -68,7 +75,8 @@ def prepare(out, device, manifest):
         raise RuntimeError("Training data changed during extraction")
     out.mkdir(parents=True, exist_ok=True)
     torch.save(dict(tokens=tokens, features=torch.cat(features), gps=torch.cat(gps),
-                    counts=counts, signature=signature), out / "train_cache.pt")
+                    counts=counts, signature=signature,
+                    source_count=len(samples)), out / "train_cache.pt")
 
 
 def mine(features, gps, counts):
@@ -101,7 +109,11 @@ def finetune(out, device, epochs, batch_size, manifest):
     data = torch.load(out / "train_cache.pt", weights_only=True, mmap=True)
     samples = reference_samples(manifest)
     counts = [view_count(s) for s in samples]
-    if data["signature"] != fingerprint(samples) or data["counts"] != counts:
+    if (
+        data["signature"] != fingerprint(samples)
+        or data["counts"] != counts
+        or data.get("source_count") != len(samples)
+    ):
         raise ValueError("Training data changed. Run --prepare again.")
     tokens, frozen, gps = data["tokens"], data["features"], data["gps"]
     net = Model(encoder=load_encoder()).to(device)

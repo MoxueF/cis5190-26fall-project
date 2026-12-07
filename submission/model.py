@@ -26,7 +26,6 @@ from torch.nn import functional as F
 
 WIDTH, HEADS = 768, 12
 FEATURE_DIM = 8448
-REFERENCES = 4531  # rows of each reference bank stored in model.pth
 RESOLUTIONS = (518,)  # encoder input sides with a bank, cheapest first
 PANORAMA_WEIGHT = 1.0  # relative to a single phone photo
 HEAD = "hybrid"            # "hybrid", "cluster" or "top5"
@@ -167,11 +166,27 @@ class SaladEncoder(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, weights_path=None):
+    def __init__(self, weights_path=None, *, reference_count=None):
         super().__init__()
         torch.set_num_threads(max(1, min(torch.get_num_threads(), available_cpus(), 8)))
         self.encoder = SaladEncoder().requires_grad_(False)
-        n = REFERENCES
+        n = reference_count
+        if n is None:
+            checkpoint = Path(weights_path) if weights_path is not None else None
+            if checkpoint is None or not checkpoint.is_file():
+                checkpoint = Path(__file__).with_name("model.pth")
+            if checkpoint.is_file():
+                saved = torch.load(
+                    checkpoint, map_location="meta", mmap=True, weights_only=True
+                )
+                key = f"reference_features_{RESOLUTIONS[0]}"
+                if key not in saved:
+                    raise ValueError(f"Checkpoint is missing {key}")
+                n = len(saved[key])
+            else:
+                n = 0
+        if n < 0:
+            raise ValueError("reference_count must be nonnegative")
         for side in RESOLUTIONS:  # float16 halves the checkpoint; cast once at first use
             self.register_buffer(
                 f"reference_features_{side}", torch.empty(n, FEATURE_DIM, dtype=torch.float16)
@@ -190,6 +205,29 @@ class Model(nn.Module):
         self._bank = {}
         self._source_xy = None
         self.eval()
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Resize reference buffers to match the checkpoint's reference bank."""
+        key = f"reference_features_{RESOLUTIONS[0]}"
+        references = state_dict.get(key)
+        if references is not None:
+            if references.ndim != 2 or references.shape[1] != FEATURE_DIM:
+                raise ValueError(f"Expected {key} with shape [N, {FEATURE_DIM}]")
+            count = len(references)
+            for side in RESOLUTIONS:
+                bank_key = f"reference_features_{side}"
+                if bank_key in state_dict and len(state_dict[bank_key]) != count:
+                    raise ValueError("Reference feature banks have inconsistent sizes")
+                buffer = getattr(self, bank_key)
+                if len(buffer) != count:
+                    setattr(self, bank_key, buffer.new_empty((count, FEATURE_DIM)))
+            if len(self.reference_xy) != count:
+                self.reference_xy = self.reference_xy.new_empty((count, 2))
+                self.reference_source = self.reference_source.new_empty((count,))
+        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self._bank.clear()
+        self._source_xy = None
+        return result
 
     # ---- encoder ---------------------------------------------------------
     @torch.inference_mode()
@@ -210,8 +248,11 @@ class Model(nn.Module):
         """Best similarity per reference image (a panorama's 48 views vote once)."""
         if self._source_xy is None:
             sources = int(self.reference_source.max()) + 1
-            order = torch.arange(len(self.reference_source))
-            first = torch.full((sources,), len(order), dtype=torch.long)
+            device = self.reference_source.device
+            order = torch.arange(len(self.reference_source), device=device)
+            first = torch.full(
+                (sources,), len(order), dtype=torch.long, device=device
+            )
             first = first.scatter_reduce(0, self.reference_source, order, "amin")
             self._source_xy, self._sources = self.reference_xy[first], sources
             # The training pack has one view per phone photo and 48 per panorama.
