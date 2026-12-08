@@ -33,6 +33,19 @@ CLUSTER_K, CLUSTER_TAU, RADIUS_M = 20, 0.05, 40.0
 TOP_K, TOP_TAU = 5, 0.02
 
 
+def _find_checkpoint(weights_path=None):
+    if weights_path is not None:
+        candidate = Path(weights_path)
+        if candidate.is_file():
+            return candidate
+    for directory in (Path(__file__).parent, Path.cwd()):
+        for filename in ("model.pt", "model.pth"):
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 
 def available_cpus():
     """CPUs this process may really use (affinity and cgroup quota aware)."""
@@ -171,18 +184,17 @@ class Model(nn.Module):
         torch.set_num_threads(max(1, min(torch.get_num_threads(), available_cpus(), 8)))
         self.encoder = SaladEncoder().requires_grad_(False)
         n = reference_count
+        checkpoint_state = None
         if n is None:
-            checkpoint = Path(weights_path) if weights_path is not None else None
-            if checkpoint is None or not checkpoint.is_file():
-                checkpoint = Path(__file__).with_name("model.pth")
-            if checkpoint.is_file():
-                saved = torch.load(
-                    checkpoint, map_location="meta", mmap=True, weights_only=True
+            checkpoint = _find_checkpoint(weights_path)
+            if checkpoint is not None:
+                checkpoint_state = torch.load(
+                    checkpoint, map_location="cpu", mmap=True, weights_only=True
                 )
                 key = f"reference_features_{RESOLUTIONS[0]}"
-                if key not in saved:
+                if key not in checkpoint_state:
                     raise ValueError(f"Checkpoint is missing {key}")
-                n = len(saved[key])
+                n = len(checkpoint_state[key])
             else:
                 n = 0
         if n < 0:
@@ -205,6 +217,8 @@ class Model(nn.Module):
         self._bank = {}
         self._source_xy = None
         self.eval()
+        if checkpoint_state is not None:
+            self.load_state_dict(checkpoint_state)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         """Resize reference buffers to match the checkpoint's reference bank."""
@@ -247,6 +261,11 @@ class Model(nn.Module):
     def _candidates(self, similarity):
         """Best similarity per reference image (a panorama's 48 views vote once)."""
         if self._source_xy is None:
+            if self.reference_source.numel() == 0:
+                raise RuntimeError(
+                    "No reference bank is loaded. Expected model.pt or model.pth "
+                    "beside model.py, or a state dict loaded by the evaluation runner."
+                )
             sources = int(self.reference_source.max()) + 1
             device = self.reference_source.device
             order = torch.arange(len(self.reference_source), device=device)

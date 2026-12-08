@@ -195,8 +195,8 @@ def finetune(
     tail = torch.nn.Sequential(dino.blocks[-1], dino.norm, net.encoder.aggregator)
     tail.requires_grad_(True).eval()
     optimizer = torch.optim.AdamW([
-        {"params": tail[:2].parameters(), "lr": 2e-4},
-        {"params": tail[2].parameters(), "lr": 2e-6},
+        {"params": tail[:2].parameters(), "lr": 2e-6},
+        {"params": tail[2].parameters(), "lr": 2e-5},
     ], weight_decay=0.01)
 
     @torch.no_grad()
