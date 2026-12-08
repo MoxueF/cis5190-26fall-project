@@ -63,38 +63,69 @@ averages two coordinate estimates with equal weight. One uses the strongest
 40 m neighborhood among the top 20 matches. The other uses the five most
 similar photos. Both use similarity-weighted coordinates.
 
-### Rebuild from local inputs
+### Prepare the submission manifest
 
-Use the same pretrained checkpoint and training data layout as the baseline
-below. The first 583 records of `data/train.csv` must match the original
-training manifest. The scripts check its digest and exclude later additions.
-The training cache requires about 3.5 GiB. Run from the repository root.
+Run the commands from the repository root. Place the [published dataset](https://huggingface.co/datasets/luoluobuli/CIS5190-final)
+under `data/`, keeping the image paths relative to `data/train.csv`.
 
-Validation is opt-in; without `--validation-sources`,
-fine-tuning uses all manifest rows and writes to `outputs/final`.
+The 607-row release includes 24 phone photos added after the submission.
+The scripts read **every row** in the supplied manifest. To reproduce the
+submitted reference bank, keep the first **583 data rows** in their original
+order. This command works in PowerShell and Bash and leaves `train.csv` intact.
 
-Optional tuning run: split 50 source images (photos or panoramas).
 ```bash
-python -m scripts.finetune --prepare --out outputs/tuning --validation-sources 50
-python -m scripts.finetune --out outputs/tuning --validation-sources 50
-python -m scripts.validation
-```
-Selected panoramas are converted to 24 views with `tools/panorama_split.py`; one
-seeded random view is used for validation.
-
-Final run: train on all photos and panoramas.
-```bash
-python -m scripts.finetune --prepare
-python -m scripts.finetune
-python -m scripts.build_submission
+python -c "import pandas as pd; pd.read_csv('data/train.csv', dtype=str, nrows=583).to_csv('data/train_583.csv', index=False)"
+python -m tools.check_manifest data/train_583.csv
 ```
 
-The first two commands cache 224px features and fine-tune the last DINOv2
-block, final normalization and SALAD for two epochs. If you already have
-the matching `outputs/contrastive_48/model.pth`, run only the last command.
-It encodes the training images at 518px and writes `submission/model.pth`.
-Use that file together with `submission/model.py` and
-`submission/preprocess.py`. Data, caches and model weights stay local.
+Expect 84 panoramas and 499 phone photos, giving 4,531 reference views.
+The full 607-row manifest produces 4,555 views and is incompatible with the
+original 4,531-view checkpoint. Use the same manifest throughout each run.
+
+### Build the 518px submission
+
+Choose one of the following paths. Both write `submission/model.pth`.
+Submit it together with `submission/model.py` and `submission/preprocess.py`.
+
+**A. Fine-tune from pretrained SALAD weights**
+
+Save the [pretrained weights](https://github.com/serizba/salad/releases/download/v1.0.0/dino_salad.ckpt)
+as `checkpoints/dino_salad.ckpt`. Preparation caches about 3.5 GiB of features
+at 224 px. Fine-tuning updates the last DINOv2 block, final normalization
+and SALAD for two epochs. Validation is off by default.
+
+```bash
+python -m scripts.finetune --prepare --manifest data/train_583.csv
+python -m scripts.finetune --manifest data/train_583.csv
+python -m scripts.build_submission --manifest data/train_583.csv --checkpoint outputs/final/model.pth
+```
+
+**B. Reuse the original fine-tuned checkpoint**
+
+If you already have the matching `outputs/contrastive_48/model.pth`, skip
+preparation and fine-tuning. Specify its path explicitly because the builder
+defaults to `outputs/final/model.pth`.
+
+```bash
+python -m scripts.build_submission --manifest data/train_583.csv --checkpoint outputs/contrastive_48/model.pth
+```
+
+### Optional local validation
+
+This example selects 50 sources with seed 5190 and evaluates the 224 px
+KRR model. The submitted model uses 518 px hybrid voting.
+
+```bash
+python -m scripts.finetune --prepare --manifest data/train_583.csv --out outputs/tuning --validation-sources 50
+python -m scripts.finetune --manifest data/train_583.csv --out outputs/tuning --validation-sources 50
+python -m scripts.validation --manifest data/train_583.csv --run-dir outputs/tuning
+```
+
+Selected phone photos are held out entirely. For each selected panorama,
+one of 24 views becomes the validation query. The 15 views at least 90°
+away in yaw remain eligible for training. The script then samples half of
+all eligible training views across sources. Metrics are saved to
+`outputs/tuning/validation_results.json`.
 
 Run `python -m unittest discover -s tests` to check the code. The original
 224px KRR baseline remains available through `scripts/train.py`.
