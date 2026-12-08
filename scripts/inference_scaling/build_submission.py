@@ -1,138 +1,95 @@
-"""Assemble a leaderboard submission (model.py, preprocess.py, model.pth).
-
-Run from the repository root after pack_for_cloud.py:
-
-    python scripts/inference_scaling/build_submission.py
-
-The fine-tuned encoder comes from --checkpoint and the reference bank from the
-team's own packed 224x224 training views; no other images enter the model.
-One bank is stored per encoder input size (224 reuses the checkpoint's stored
-references, larger sizes are encoded here; a GPU takes about a minute).
-Nothing is submitted anywhere and no existing file is overwritten: everything
-is written to --out.
-"""
+"""Build the fixed 518 px submission from the TTA study's original training views."""
 
 import argparse
 import csv
-import importlib.util
 import json
-import sys
-import time
+import shutil
 from pathlib import Path
 
 import numpy as np
 import torch
 
+if __package__:
+    from .submission import model
+else:
+    from submission import model
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+STUDY = ROOT / "outputs/inference_scaling"
 
 
-def load_module(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+def reference_sources(views):
+    """Reject other study packs before associating descriptors with camera positions."""
+    source = torch.tensor([int(row["source"]) for row in views], dtype=torch.long)
+    counts = torch.bincount(source)
+    if (len(counts) != 583 or (counts == 48).sum() != 84 or (counts == 1).sum() != 499):
+        raise ValueError("Expected 84 panoramas with 48 views each and 499 phone photos")
+    for i, row in enumerate(views):
+        kind = "panorama" if counts[source[i]] == 48 else "photo"
+        if int(row["view"]) != i or row["image_type"] != kind:
+            raise ValueError(f"Invalid training view at row {i}")
+    return source
 
 
-def stack(folder, names):
-    return np.concatenate([np.load(folder / name, mmap_mode="r") for name in names])
+@torch.inference_mode()
+def build(pack, checkpoint, out, device, batch_size):
+    info = json.loads((pack / "PACK_DONE.json").read_text(encoding="utf-8"))
+    if "training_views" in info.get("errors", {}):
+        raise ValueError("Training view packing failed")
+    with (pack / "train_views.csv").open(encoding="utf-8") as stream:
+        views = list(csv.DictReader(stream))
+    source = reference_sources(views)
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    xy = state["targets"][:, :2].contiguous()
+    gps = torch.tensor([[float(r["latitude"]), float(r["longitude"])] for r in views],
+                       dtype=torch.float64)
+    expected = xy / state["meters_per_degree"] + state["origin_degrees"]
+    torch.testing.assert_close(gps, expected, rtol=0, atol=1e-9)
+
+    net = model.Model(reference_count=len(source))
+    net.encoder.load_state_dict({
+        k.removeprefix("encoder."): v for k, v in state.items() if k.startswith("encoder.")
+    })
+    net.reference_xy.copy_(xy)
+    net.reference_source.copy_(source)
+    net.origin_degrees.copy_(state["origin_degrees"])
+    net.meters_per_degree.copy_(state["meters_per_degree"])
+    net.to(device)
+    offset = 0
+    for name in info["training"]["files"]:
+        pixels = np.load(pack / name, mmap_mode="r")
+        for start in range(0, len(pixels), batch_size):
+            batch = torch.from_numpy(pixels[start:start + batch_size].copy()).to(device)
+            end = offset + len(batch)
+            net.reference_features_518[offset:end].copy_(net.describe(batch))
+            offset = end
+        print(f"Encoded {offset}/{len(source)} reference views", flush=True)
+    if offset != len(source) or not net.reference_features_518.isfinite().all():
+        raise ValueError("Incomplete or non-finite 518 px reference bank")
+
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save(net.cpu().state_dict(), out / "model.pth")
+    for name in ("model.py", "preprocess.py"):
+        shutil.copyfile(HERE / "submission" / name, out / name)
+    print(f"Saved submission to {out}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=ROOT / "outputs/contrastive_48/model.pth")
-    parser.add_argument("--pack", type=Path, default=ROOT / "outputs/inference_scaling/pack")
-    parser.add_argument("--out", type=Path, default=ROOT / "outputs/inference_scaling/submission")
-    parser.add_argument("--template", type=Path, default=HERE / "submission")
-    parser.add_argument("--resolutions", type=int, nargs="+", default=[224, 322, 448],
-                        help="encoder input sides (multiples of 14), cheapest first")
-    parser.add_argument("--bank", action="append", default=[], metavar="SIDE=FILE.npy",
-                        help="use precomputed [N, 8448] descriptors for one side (testing)")
+    parser.add_argument("--pack", type=Path, default=STUDY / "pack")
+    parser.add_argument("--out", type=Path, default=STUDY / "submission_518_84p")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
-    if any(side % 14 for side in args.resolutions) or args.resolutions != sorted(args.resolutions):
-        parser.error("--resolutions must be ascending multiples of 14")
-    info = json.loads((args.pack / "PACK_DONE.json").read_text(encoding="utf-8"))
-    state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    with (args.pack / "train_views.csv").open(encoding="utf-8") as stream:
-        source = torch.tensor([int(row["source"]) for row in csv.DictReader(stream)])
-    count = len(state["reference_features"])
-    if len(source) != count:
-        raise ValueError("Pack and checkpoint disagree on the number of training views")
-
-    # model.py with the build constants filled in
-    rows = (args.template / "model.py").read_text(encoding="utf-8").splitlines()
-    constants = {"REFERENCES": str(count), "RESOLUTIONS": repr(tuple(args.resolutions))}
-    for name, value in constants.items():
-        lines = [i for i, line in enumerate(rows) if line.startswith(f"{name} = ")]
-        if len(lines) != 1:
-            raise ValueError(f"Template must define {name} exactly once")
-        comment = rows[lines[0]].partition("#")[2]
-        rows[lines[0]] = f"{name} = {value}" + (f"  #{comment}" if comment else "")
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "model.py").write_text("\n".join(rows) + "\n", encoding="utf-8")
-    (args.out / "preprocess.py").write_text(
-        (args.template / "preprocess.py").read_text(encoding="utf-8"), encoding="utf-8"
-    )
-
-    module = load_module(args.out / "model.py", "submission_model")
-    net = module.Model()
-    encoder = {k: v for k, v in state.items() if k.startswith("encoder.")}
-    net.load_state_dict(encoder, strict=False)
-    net.to(args.device)
-    given = dict(item.split("=", 1) for item in args.bank)
-    final = dict(encoder)
-    tick = time.time()
-    for side in args.resolutions:
-        if str(side) in given:
-            features = torch.from_numpy(np.load(given[str(side)]))
-        elif side == 224:
-            features = state["reference_features"]
-        else:
-            pixels = stack(args.pack, info["training"]["files"])
-            parts = []
-            for start in range(0, len(pixels), 32):
-                chunk = torch.from_numpy(np.ascontiguousarray(pixels[start : start + 32]))
-                parts.append(net.describe(chunk.to(args.device), side).cpu())
-                if start % 640 == 0:
-                    print(f"bank {side}: {start}/{len(pixels)}", flush=True)
-            features = torch.cat(parts)
-        if features.shape != (count, module.FEATURE_DIM):
-            raise ValueError(f"Bank {side} has shape {tuple(features.shape)}")
-        final[f"reference_features_{side}"] = features.to(torch.float16)
-    print(f"banks ready in {time.time() - tick:.0f} s", flush=True)
-    final.update({
-        "reference_xy": state["targets"][:, :2].contiguous(),
-        "reference_source": source,
-        "origin_degrees": state["origin_degrees"],
-        "meters_per_degree": state["meters_per_degree"],
-    })
-    torch.save(final, args.out / "model.pth")
-
-    # reload exactly as eval_project_a.py does and predict a few photos
-    check = load_module(args.out / "model.py", "submission_check")
-    fresh = check.Model(weights_path="__no_weights__.pth")
-    target = fresh.state_dict()
-    loaded = torch.load(args.out / "model.pth", map_location="cpu")
-    kept = {k: v for k, v in loaded.items() if k in target and target[k].shape == v.shape}
-    if set(kept) != set(target):
-        raise ValueError(f"Course loader would drop: {sorted(set(target) - set(kept))}")
-    fresh.load_state_dict(kept, strict=False)
-    sample = torch.from_numpy(np.ascontiguousarray(
-        stack(args.pack, info["tests"]["2026-12_asasun287"]["files"])[:8]))
-    predictions = fresh.predict(list(sample)).tolist()
-    summary = {
-        "checkpoint": str(args.checkpoint),
-        "references": count,
-        "resolutions": args.resolutions,
-        "head": module.HEAD,
-        "model_pth_mb": round((args.out / "model.pth").stat().st_size / 1e6, 1),
-        "resolution_chosen_for_this_check": fresh._side,
-        "sample_predictions": predictions,
-    }
-    (args.out / "build.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(json.dumps(summary, indent=2))
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    if (args.out / "model.pth").resolve() == args.checkpoint.resolve():
+        parser.error("Keep the training checkpoint separate from the submission")
+    if (args.out / "model.pt").exists():
+        parser.error("Choose an output directory without a competing model.pt")
+    build(args.pack, args.checkpoint, args.out, args.device, args.batch_size)
 
 
 if __name__ == "__main__":

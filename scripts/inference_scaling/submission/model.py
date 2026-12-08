@@ -1,8 +1,7 @@
 """Image2GPS: DINOv2 + SALAD descriptors with a retrieval-style GPS head.
 
 One fine-tuned SALAD encoder describes each 224x224 photo.  Before encoding,
-the photo is bicubically enlarged inside the model (224 -> 448 when time
-allows): more, smaller patches gave consistently lower error than 224.
+the photo is bicubically enlarged inside the model (224 -> 518).
 The descriptor is compared with a bank of labelled reference descriptors, and
 two estimates from the most similar reference images are averaged:
 
@@ -10,9 +9,8 @@ two estimates from the most similar reference images are averaged:
   similarity-weighted mean inside the winning region;
 * top-5: the similarity-weighted mean of the five best reference images.
 
-The resolution is chosen once, on the first batch, from the number of test
-rows reported by preprocess.py and the measured speed, so the 7-minute limit
-holds for any test size.
+Each reference photo contributes its best view once. Panoramas and phone
+photos have the same weight.
 
 SALAD by Sergio Izquierdo and Javier Civera (GPL-3.0).
 https://github.com/serizba/salad/tree/6aede13a3f6c25750bf7fde10209c06cb73060bb
@@ -20,29 +18,33 @@ https://github.com/serizba/salad/tree/6aede13a3f6c25750bf7fde10209c06cb73060bb
 
 import math
 import os
-import time
 from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-_IMPORTED = time.perf_counter()
-
 WIDTH, HEADS = 768, 12
 FEATURE_DIM = 8448
-# ---- values written by build_submission.py --------------------------------
-REFERENCES = 4531          # rows of each reference bank stored in model.pth
-RESOLUTIONS = (224, 322, 448)  # encoder input sides with a bank, cheapest first
-# ----------------------------------------------------------------------------
-# Cost of one image at each side relative to 224 (FP32, measured on 2 vCPUs).
-RELATIVE_COST = {224: 1.0, 280: 1.8, 322: 2.8, 392: 4.8, 448: 7.0}
+RESOLUTIONS = (518,)  # encoder input sides with a bank, cheapest first
+PANORAMA_WEIGHT = 1.0  # relative to a single phone photo
 HEAD = "hybrid"            # "hybrid", "cluster" or "top5"
 CLUSTER_K, CLUSTER_TAU, RADIUS_M = 20, 0.05, 40.0
 TOP_K, TOP_TAU = 5, 0.02
-TIME_BUDGET_S = 330.0      # wall-clock target measured from importing this file
-UNKNOWN_ROWS = 2000        # assumed test size when preprocess.py did not report one
-ROWS_VARIABLE = "IMAGE2GPS_ROWS"
+
+
+def _find_checkpoint(weights_path=None):
+    if weights_path is not None:
+        candidate = Path(weights_path)
+        if candidate.is_file():
+            return candidate
+    for directory in (Path(__file__).parent, Path.cwd()):
+        for filename in ("model.pt", "model.pth"):
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate
+    return None
+
 
 
 def available_cpus():
@@ -106,6 +108,9 @@ class DinoBase(nn.Module):
         patches = self.patch_embed["proj"](images).flatten(2).transpose(1, 2)
         tokens = torch.cat([self.cls_token.expand(len(images), -1, -1), patches], dim=1)
         side = images.shape[-1] // 14
+        if side == 37:
+            # At 518 px the patch grid already matches the learned positions.
+            return self.norm(self.blocks(tokens + self.pos_embed.to(tokens.dtype)))
         grid = self.pos_embed[:, 1:].reshape(1, 37, 37, WIDTH).permute(0, 3, 1, 2)
         grid = F.interpolate(
             grid.float(),
@@ -174,11 +179,26 @@ class SaladEncoder(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, weights_path=None):
+    def __init__(self, weights_path=None, *, reference_count=None):
         super().__init__()
         torch.set_num_threads(max(1, min(torch.get_num_threads(), available_cpus(), 8)))
         self.encoder = SaladEncoder().requires_grad_(False)
-        n = REFERENCES
+        n = reference_count
+        checkpoint_state = None
+        if n is None:
+            checkpoint = _find_checkpoint(weights_path)
+            if checkpoint is not None:
+                checkpoint_state = torch.load(
+                    checkpoint, map_location="cpu", mmap=True, weights_only=True
+                )
+                key = f"reference_features_{RESOLUTIONS[0]}"
+                if key not in checkpoint_state:
+                    raise ValueError(f"Checkpoint is missing {key}")
+                n = len(checkpoint_state[key])
+            else:
+                n = 0
+        if n < 0:
+            raise ValueError("reference_count must be nonnegative")
         for side in RESOLUTIONS:  # float16 halves the checkpoint; cast once at first use
             self.register_buffer(
                 f"reference_features_{side}", torch.empty(n, FEATURE_DIM, dtype=torch.float16)
@@ -193,14 +213,39 @@ class Model(nn.Module):
         self.register_buffer(
             "_rgb_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False
         )
-        self._side = None       # chosen on the first batch, then fixed
+        self._side = RESOLUTIONS[0]
         self._bank = {}
         self._source_xy = None
         self.eval()
+        if checkpoint_state is not None:
+            self.load_state_dict(checkpoint_state)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Resize reference buffers to match the checkpoint's reference bank."""
+        key = f"reference_features_{RESOLUTIONS[0]}"
+        references = state_dict.get(key)
+        if references is not None:
+            if references.ndim != 2 or references.shape[1] != FEATURE_DIM:
+                raise ValueError(f"Expected {key} with shape [N, {FEATURE_DIM}]")
+            count = len(references)
+            for side in RESOLUTIONS:
+                bank_key = f"reference_features_{side}"
+                if bank_key in state_dict and len(state_dict[bank_key]) != count:
+                    raise ValueError("Reference feature banks have inconsistent sizes")
+                buffer = getattr(self, bank_key)
+                if len(buffer) != count:
+                    setattr(self, bank_key, buffer.new_empty((count, FEATURE_DIM)))
+            if len(self.reference_xy) != count:
+                self.reference_xy = self.reference_xy.new_empty((count, 2))
+                self.reference_source = self.reference_source.new_empty((count,))
+        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self._bank.clear()
+        self._source_xy = None
+        return result
 
     # ---- encoder ---------------------------------------------------------
     @torch.inference_mode()
-    def describe(self, pixels, side=224):
+    def describe(self, pixels, side=RESOLUTIONS[0]):
         """uint8 RGB [N, 3, 224, 224] -> unit descriptors, encoded at ``side`` pixels."""
         if pixels.dtype != torch.uint8 or pixels.shape[1:] != (3, 224, 224):
             raise ValueError("Expected uint8 RGB [N, 3, 224, 224]")
@@ -216,64 +261,59 @@ class Model(nn.Module):
     def _candidates(self, similarity):
         """Best similarity per reference image (a panorama's 48 views vote once)."""
         if self._source_xy is None:
+            if self.reference_source.numel() == 0:
+                raise RuntimeError(
+                    "No reference bank is loaded. Expected model.pt or model.pth "
+                    "beside model.py, or a state dict loaded by the evaluation runner."
+                )
             sources = int(self.reference_source.max()) + 1
-            order = torch.arange(len(self.reference_source))
-            first = torch.full((sources,), len(order), dtype=torch.long)
+            device = self.reference_source.device
+            order = torch.arange(len(self.reference_source), device=device)
+            first = torch.full(
+                (sources,), len(order), dtype=torch.long, device=device
+            )
             first = first.scatter_reduce(0, self.reference_source, order, "amin")
             self._source_xy, self._sources = self.reference_xy[first], sources
+            # The training pack has one view per phone photo and 48 per panorama.
+            self._is_panorama = torch.bincount(self.reference_source) > 1
         batch = len(similarity)
         scores = similarity.new_full((batch, self._sources), -torch.inf).scatter_reduce(
             1, self.reference_source.expand(batch, -1), similarity, "amax"
         )
         top, index = scores.topk(min(max(CLUSTER_K, TOP_K), self._sources), dim=1)
-        return top, self._source_xy[index]
+        factor = torch.where(self._is_panorama[index], PANORAMA_WEIGHT, 1.0)
+        return top, self._source_xy[index], factor
 
     @staticmethod
     def _weighted_mean(weight, xy):
         return (weight[:, :, None] * xy).sum(1) / weight.sum(1, keepdim=True)
 
-    def _cluster_vote(self, top, xy):
+    def _cluster_vote(self, top, xy, factor):
         top, xy = top[:, :CLUSTER_K], xy[:, :CLUSTER_K]
         weight = ((top - top[:, :1]) / CLUSTER_TAU).exp()
         near = torch.cdist(xy, xy) <= RADIUS_M
         best = (near * weight[:, None, :]).sum(2).argmax(1)
-        return self._weighted_mean(weight * near[torch.arange(len(top)), best], xy)
+        # Keep the winning region independent of the coordinate weight bonus.
+        weight = weight * factor[:, :CLUSTER_K] * near[torch.arange(len(top)), best]
+        return self._weighted_mean(weight, xy)
 
-    def _top_k(self, top, xy):
+    def _top_k(self, top, xy, factor):
         top, xy = top[:, :TOP_K], xy[:, :TOP_K]
-        return self._weighted_mean(((top - top[:, :1]) / TOP_TAU).exp(), xy)
+        weight = ((top - top[:, :1]) / TOP_TAU).exp() * factor[:, :TOP_K]
+        return self._weighted_mean(weight, xy)
 
-    def locate(self, descriptors, side=224):
+    def locate(self, descriptors, side=RESOLUTIONS[0]):
         if side not in self._bank:
             self._bank[side] = getattr(self, f"reference_features_{side}").float()
         similarity = (descriptors @ self._bank[side].T).double()
-        top, xy = self._candidates(similarity)
+        top, xy, factor = self._candidates(similarity)
         if HEAD == "cluster":
-            offsets = self._cluster_vote(top, xy)
+            offsets = self._cluster_vote(top, xy, factor)
         elif HEAD == "top5":
-            offsets = self._top_k(top, xy)
+            offsets = self._top_k(top, xy, factor)
         else:
-            offsets = (self._cluster_vote(top, xy) + self._top_k(top, xy)) / 2
+            offsets = (self._cluster_vote(top, xy, factor) + self._top_k(top, xy, factor)) / 2
         return offsets / self.meters_per_degree + self.origin_degrees
-
-    # ---- budget ----------------------------------------------------------
-    def _choose_side(self, first_batch):
-        """Largest encoder input whose projected run time fits the budget."""
-        try:
-            rows = int(os.environ[ROWS_VARIABLE])
-        except (KeyError, ValueError):
-            rows = UNKNOWN_ROWS
-        base = RESOLUTIONS[0]
-        self.describe(first_batch[:2], base)  # warm-up
-        tick = time.perf_counter()
-        self.describe(first_batch, base)
-        per_image = (time.perf_counter() - tick) / len(first_batch) / RELATIVE_COST[base]
-        left = TIME_BUDGET_S - (time.perf_counter() - _IMPORTED)
-        chosen = base
-        for side in RESOLUTIONS:
-            if max(rows, len(first_batch)) * per_image * RELATIVE_COST[side] * 1.25 <= left:
-                chosen = side
-        return chosen
 
     @torch.inference_mode()
     def forward(self, batch):
@@ -287,12 +327,7 @@ class Model(nn.Module):
             return self.origin_degrees.new_empty((0, 2))
         out = []
         for pixels in batch.split(16):
-            if self._side is None:
-                self._side = self._choose_side(pixels)
             side = self._side
-            # safety valve: past the budget, finish at the cheapest resolution
-            if time.perf_counter() - _IMPORTED > TIME_BUDGET_S:
-                side = RESOLUTIONS[0]
             out.append(self.locate(self.describe(pixels, side), side))
         return torch.cat(out)
 

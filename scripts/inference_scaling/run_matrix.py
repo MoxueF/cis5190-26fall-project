@@ -43,6 +43,12 @@ def groups():
             tta.append((f"{label} {key} | cont | cl20 | desc-mean",
                         dict(models=[C], views=views, tag=tag, head=CL20, view_fusion="desc-mean")))
         g[f"tta_{label}"] = tta
+    # Hold the final model and reference bank fixed while varying query views.
+    g["tta_518"] = [
+        (f"518 | {key} | hybrid", dict(models=[C], views=views, tag="@r518",
+                                      head=("hybrid", {}), view_fusion="desc-mean"))
+        for key, views in {"orig": ["orig"], **TTA_SETS}.items()
+    ]
     res = []
     for tag in ("@bf16", "@r322@bf16", "@r448@bf16", "", "@r322"):
         for head_name, head in (("krr", KRR), ("cl20", CL20)):
@@ -66,7 +72,10 @@ def main():
                 st._desc.clear(); st._gram.clear(); st._coef.clear()
                 last_tag = pipe.get("tag", "")
             try:
-                e = st.errors(pipe)
+                if group == "tta_518":
+                    e = st.errors(pipe, protocols=("2026", "2025", "starter"))
+                else:
+                    e = st.errors(pipe)
             except FileNotFoundError as missing:
                 print(f"skip {label}: {Path(str(missing.filename)).name}", flush=True)
                 continue
@@ -74,9 +83,11 @@ def main():
             rows.append({"group": group, "pipeline": label, "forwards": len(pipe["views"]),
                          "tails": len(pipe["models"]), **summarize(e)})
             r = rows[-1]
+            cv = (f"stcv {r['starter_cv_mean']:5.2f} p90 {r['starter_cv_p90']:5.1f} "
+                  if "starter_cv_mean" in r else "")
             print(f"{label:46s} 26 {r['2026_mean']:6.2f} 25 {r['2025_mean']:6.2f} comb {r['combined_mean']:6.2f} "
-                  f"o100 {r['combined_over100']:3d} st {r['starter_mean']:6.2f} stcv {r['starter_cv_mean']:5.2f} "
-                  f"p90 {r['starter_cv_p90']:5.1f} [{time.time() - tick:.0f}s]", flush=True)
+                  f"o100 {r['combined_over100']:3d} st {r['starter_mean']:6.2f} "
+                  f"{cv}[{time.time() - tick:.0f}s]", flush=True)
         pd.DataFrame(rows).to_csv(out / f"{group}.csv", index=False)
         np.savez_compressed(out / f"{group}_errors.npz",
                             **{f"{l}|{p}": v.astype(np.float32) for l, d in errs.items() for p, v in d.items()})

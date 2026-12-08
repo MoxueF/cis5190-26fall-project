@@ -21,7 +21,15 @@ import numpy as np
 import its_head as H
 from its_lib import Geo, Pack, cosine, fit_krr, haversine_m, metrics, predict_krr, source_weights
 
+
+def hybrid_vote(similarity, bank):
+    cluster = H.cluster_vote(similarity, bank, k=20, tau=0.05, radius=40.0)
+    visual = H.topk_softmax(similarity, bank, k=5, tau=0.02)
+    return (cluster + visual) / 2
+
+
 HEADS = {
+    "hybrid": hybrid_vote,
     "krr": None,  # handled separately (needs fitted coefficients)
     "topk": H.topk_softmax,
     "cluster": H.cluster_vote,

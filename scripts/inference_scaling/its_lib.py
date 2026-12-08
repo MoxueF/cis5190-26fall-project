@@ -188,6 +188,9 @@ class SharedSalad(nn.Module):
         dino = self.dino
         patches = dino.patch_embed["proj"](images).flatten(2).transpose(1, 2)
         tokens = torch.cat([dino.cls_token.expand(len(images), -1, -1), patches], dim=1)
+        if tokens.shape[1] == dino.pos_embed.shape[1]:
+            # The final 518 px encoder uses the native 37 x 37 positions.
+            return dino.blocks(tokens + dino.pos_embed.to(tokens.dtype))
         grid = dino.pos_embed[:, 1:].reshape(1, 37, 37, WIDTH).permute(0, 3, 1, 2)
         side = images.shape[-1] // 14
         grid = F.interpolate(

@@ -54,8 +54,6 @@ def prepare_data(csv_path):
     if csv_path.is_dir():
         csv_path = sorted(csv_path.glob("*.csv"))[0]
     table = pd.read_csv(csv_path)
-    # Tell model.py how many rows it will see so it can budget extra views.
-    os.environ["IMAGE2GPS_ROWS"] = str(len(table))
     names = table[_column(table.columns, IMAGE_COLUMNS)].astype(str)
     paths = [
         Path(name) if Path(name).is_absolute() else csv_path.parent / name
