@@ -70,15 +70,17 @@ below. The first 583 records of `data/train.csv` must match the original
 training manifest. The scripts check its digest and exclude later additions.
 The training cache requires about 3.5 GiB. Run from the repository root.
 
-Validation is opt-in; without `--validation-photos`,
+Validation is opt-in; without `--validation-sources`,
 fine-tuning uses all manifest rows and writes to `outputs/final`.
 
-Optional tuning run: split 50 photos.
+Optional tuning run: split 50 source images (photos or panoramas).
 ```bash
-python -m scripts.finetune --prepare --out outputs/tuning --validation-photos 50
-python -m scripts.finetune --out outputs/tuning --validation-photos 50
+python -m scripts.finetune --prepare --out outputs/tuning --validation-sources 50
+python -m scripts.finetune --out outputs/tuning --validation-sources 50
 python -m scripts.validation
 ```
+Held-out panoramas are converted to 24 views with `tools/panorama_split.py`; one
+seeded random view is used for validation. The complete source stays out of training.
 
 Final run: train on all photos and panoramas.
 ```bash

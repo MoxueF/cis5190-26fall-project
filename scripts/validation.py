@@ -1,60 +1,164 @@
-"""Create a fixed 50-photo holdout and score its GPS predictions."""
+"""Hold out source images and score one 224px query per validation source."""
 
 import argparse
+import csv
+import hashlib
 import json
 import math
+import random
 from pathlib import Path
 from statistics import median
 
+import numpy as np
 import torch
+from PIL import Image, ImageOps
 
 from scripts.model import Model
-from scripts.preprocess import load_samples, training_batches, view_count
+from scripts.preprocess import IMAGE_SIZE, load_samples, view_count
 from scripts.train import ROOT
 
 DEFAULT_MANIFEST = ROOT / "data/train.csv"
 DEFAULT_RUN = ROOT / "outputs/tuning"
-VALIDATION_PHOTOS = 50
+VALIDATION_SOURCES = 50
 SPLIT_SEED = 5190
+PANORAMA_YAW_COUNT = 8
+PANORAMA_PITCHES = (-15, 0, 15)
+PANORAMA_FOV = 53
+PANORAMA_VIEW_SIZE = (240, 320)
 
 
-def split_samples(samples, validation_photos=VALIDATION_PHOTOS, seed=SPLIT_SEED):
-    """Hold out a seeded random photo subset; keep every panorama in training."""
-    import random
-
-    if validation_photos < 0:
-        raise ValueError("validation_photos must be nonnegative")
-    photos = [sample for sample in samples if sample.image_type == "photo"]
-    if validation_photos >= len(photos) and validation_photos != 0:
+def split_samples(samples, validation_sources=0, seed=SPLIT_SEED):
+    """Randomly hold out complete photo or panorama source rows."""
+    if validation_sources < 0:
+        raise ValueError("validation_sources must be nonnegative")
+    if validation_sources >= len(samples) and validation_sources != 0:
         raise ValueError(
-            f"Need more than {validation_photos} photos to leave photos for training; "
-            f"found {len(photos)}"
+            f"Need more than {validation_sources} sources to leave training data; "
+            f"found {len(samples)}"
         )
-    chosen = set(random.Random(seed).sample(range(len(photos)), validation_photos))
-    validation_paths = {photos[index].image_path for index in chosen}
+    chosen = set(random.Random(seed).sample(range(len(samples)), validation_sources))
+    validation_paths = {samples[index].image_path for index in chosen}
     training = [sample for sample in samples if sample.image_path not in validation_paths]
     validation = [sample for sample in samples if sample.image_path in validation_paths]
-    if not training or len(validation) != validation_photos:
+    if not training or len(validation) != validation_sources:
         raise ValueError("Could not create the requested train/validation split")
     return training, validation
 
 
 def split_record(samples, validation_metadata):
-    """Recreate a recorded split and reject a changed manifest or seed."""
+    """Recreate a recorded source split and reject a changed manifest or seed."""
     if not isinstance(validation_metadata, dict):
         raise ValueError("Training metadata does not contain a validation split")
     training, validation = split_samples(
         samples,
-        validation_photos=int(validation_metadata["count"]),
+        validation_sources=int(validation_metadata["count"]),
         seed=int(validation_metadata["seed"]),
     )
     paths = [sample.image_path.as_posix() for sample in validation]
     if paths != validation_metadata.get("paths"):
         raise ValueError(
-            "The validation photo list no longer matches training.json; "
+            "The validation source list no longer matches training.json; "
             "prepare and train again"
         )
     return training, validation
+
+
+def prepare_validation_views(samples, run_dir, seed=SPLIT_SEED):
+    """Use panorama_split.py to create 24 candidates and pick one per panorama."""
+    from tools import panorama_split
+
+    items = []
+    for sample in samples:
+        source_path = sample.image_path.as_posix()
+        if sample.image_type == "photo":
+            items.append(
+                dict(
+                    source_path=source_path,
+                    image_type="photo",
+                    image_path=source_path,
+                    view_index=None,
+                    yaw_deg=None,
+                    pitch_deg=None,
+                )
+            )
+            continue
+
+        source_key = hashlib.sha256(source_path.encode()).hexdigest()[:16]
+        output_root = run_dir / "validation_views" / source_key
+        args = panorama_split.parse_args(
+            [
+                "--input",
+                str(sample.image_path),
+                "--output",
+                str(output_root),
+                "--views",
+                str(PANORAMA_YAW_COUNT),
+                "--pitches",
+                *(str(pitch) for pitch in PANORAMA_PITCHES),
+                "--fov",
+                str(PANORAMA_FOV),
+                "--size",
+                *(str(size) for size in PANORAMA_VIEW_SIZE),
+            ]
+        )
+        panorama_split.run_batch(args)
+        source_output = output_root / sample.image_path.stem
+        manifest_path = source_output / "manifest.csv"
+        with manifest_path.open(encoding="utf-8", newline="") as stream:
+            views = list(csv.DictReader(stream))
+        expected = PANORAMA_YAW_COUNT * len(PANORAMA_PITCHES)
+        if len(views) != expected:
+            raise ValueError(
+                f"Expected {expected} panorama validation views, found {len(views)}"
+            )
+
+        item_seed = int.from_bytes(
+            hashlib.sha256(f"{seed}:{source_path}".encode()).digest()[:8], "big"
+        )
+        view_index = random.Random(item_seed).randrange(len(views))
+        selected = views[view_index]
+        items.append(
+            dict(
+                source_path=source_path,
+                image_type="panorama",
+                image_path=(source_output / selected["view_image"]).resolve().as_posix(),
+                view_index=view_index,
+                yaw_deg=float(selected["yaw_deg"]),
+                pitch_deg=float(selected["pitch_deg"]),
+            )
+        )
+    return items
+
+
+def validation_batches(samples, items, batch_size):
+    """Load one 224px query and GPS target for each held-out source."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if len(samples) != len(items):
+        raise ValueError("Validation source and selected-view counts differ")
+    images, coordinates = [], []
+    for sample, item in zip(samples, items):
+        if item["source_path"] != sample.image_path.as_posix():
+            raise ValueError("Validation view metadata is in a different source order")
+        if item["image_type"] != sample.image_type:
+            raise ValueError("Validation view metadata has the wrong source type")
+        image_path = Path(item["image_path"])
+        if not image_path.is_file():
+            raise FileNotFoundError(
+                f"Validation view is missing: {image_path}; rerun --prepare"
+            )
+        with Image.open(image_path) as raw:
+            rgb = ImageOps.exif_transpose(raw).convert("RGB")
+            resized = rgb.resize(IMAGE_SIZE, Image.Resampling.BICUBIC)
+            images.append(np.asarray(resized, dtype=np.uint8))
+        coordinates.append((sample.latitude, sample.longitude))
+        if len(images) == batch_size:
+            chw = np.ascontiguousarray(np.stack(images).transpose(0, 3, 1, 2))
+            yield torch.from_numpy(chw), torch.tensor(coordinates, dtype=torch.float64)
+            images, coordinates = [], []
+    if images:
+        chw = np.ascontiguousarray(np.stack(images).transpose(0, 3, 1, 2))
+        yield torch.from_numpy(chw), torch.tensor(coordinates, dtype=torch.float64)
 
 
 def haversine_m(prediction, target):
@@ -85,10 +189,11 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
 
     if fingerprint(training) != training_record.get("training_signature"):
         raise ValueError("Training sources changed since this checkpoint was created")
-    if len(validation) != int(split["count"]):
-        raise ValueError(
-            f"Expected {split['count']} validation photos, found {len(validation)}"
-        )
+    if fingerprint(validation) != training_record.get("validation_signature"):
+        raise ValueError("Validation sources changed since this checkpoint was created")
+    items = split.get("items")
+    if not isinstance(items, list) or len(items) != len(validation):
+        raise ValueError("Selected validation views are missing from training.json")
 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
     expected_views = sum(view_count(sample) for sample in training)
@@ -102,14 +207,14 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
     model.to(device).eval()
 
     predictions, targets = [], []
-    for pixels, labels in training_batches(validation, batch_size):
+    for pixels, labels in validation_batches(validation, items, batch_size):
         predictions.extend(model(pixels.to(device)).cpu().tolist())
         targets.extend(labels.tolist())
     distances = [haversine_m(pred, target) for pred, target in zip(predictions, targets)]
     ordered = sorted(distances)
     p90 = ordered[math.ceil(0.9 * len(ordered)) - 1]
     metrics = {
-        "validation_photos": len(validation),
+        "validation_sources": len(validation),
         "validation_seed": split["seed"],
         "mean_distance_m": sum(distances) / len(distances),
         "median_distance_m": median(distances),
@@ -120,22 +225,24 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
     }
     metrics["predictions"] = [
         {
-            "image_path": sample.image_path.as_posix(),
+            "source_path": sample.image_path.as_posix(),
+            "image_type": sample.image_type,
+            "validation_view": item,
             "actual": target,
             "predicted": prediction,
             "distance_m": distance,
         }
-        for sample, target, prediction, distance in zip(
-            validation, targets, predictions, distances
+        for sample, item, target, prediction, distance in zip(
+            validation, items, targets, predictions, distances
         )
     ]
     output = run_dir / "validation_results.json"
     output.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     for key, value in metrics.items():
-        if key != "predictions":
-            suffix = "%" if key.endswith("_pct") else " m" if key.endswith("_m") else ""
-            print(f"{key}: {value:.2f}{suffix}" if isinstance(value, float) else f"{key}: {value}")
-    print(f"Per-photo results: {output}")
+        if key not in {"predictions", "validation_sources", "validation_seed"}:
+            suffix = "%" if key.endswith("_pct") else " m"
+            print(f"{key}: {value:.2f}{suffix}")
+    print(f"Per-source results: {output}")
     return metrics
 
 
