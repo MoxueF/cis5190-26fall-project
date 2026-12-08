@@ -13,15 +13,11 @@ from submission import model, preprocess
 class SubmissionTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
-        with (
-            patch.object(model, "SaladEncoder", torch.nn.Identity),
-            patch.object(model, "REFERENCES", 49),
-        ):
-            self.net = model.Model()
+        with patch.object(model, "SaladEncoder", torch.nn.Identity):
+            self.net = model.Model(reference_count=49)
 
     def test_submission_configuration(self):
         self.assertEqual(model.RESOLUTIONS, (518,))
-        self.assertEqual(model.REFERENCES, 84 * 48 + 499)
         self.assertEqual(model.PANORAMA_WEIGHT, 1.0)
         self.assertEqual(model.HEAD, "hybrid")
         self.assertEqual((model.CLUSTER_K, model.TOP_K), (20, 5))
