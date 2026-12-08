@@ -11,13 +11,15 @@ if __package__:
     from .model import Model, load_encoder
     from .preprocess import load_samples, training_batches, view_count
     from .train import ROOT, fit_head
+    from .validation import SPLIT_SEED, split_samples
 else:
     from model import Model, load_encoder
     from preprocess import load_samples, training_batches, view_count
     from train import ROOT, fit_head
+    from validation import SPLIT_SEED, split_samples
 
 MANIFEST = ROOT / "data/train.csv"
-OUT = ROOT / "outputs/contrastive_48"
+OUT = ROOT / "outputs/final"
 
 
 def reference_samples(manifest):
@@ -49,10 +51,12 @@ def fingerprint(samples):
 
 
 @torch.no_grad()
-def prepare(out, device, manifest):
+def prepare(out, device, manifest, validation_photos=0, seed=SPLIT_SEED):
     samples = reference_samples(manifest)
-    signature = fingerprint(samples)
-    counts = [view_count(s) for s in samples]
+    training, validation = split_samples(samples, validation_photos, seed)
+    signature = fingerprint(training)
+    counts = [view_count(sample) for sample in training]
+    validation_paths = [sample.image_path.as_posix() for sample in validation]
     net = Model(encoder=load_encoder()).to(device)
     tokens = torch.empty(sum(counts), 257, 768)
     offset = 0
@@ -63,7 +67,7 @@ def prepare(out, device, manifest):
     hook = net.encoder.backbone["model"].blocks[-1].register_forward_pre_hook(capture)
     features, gps = [], []
     try:
-        for pixels, labels in training_batches(samples, 8):
+        for pixels, labels in training_batches(training, 8):
             features.append(net.encode(pixels).cpu())
             gps.append(labels)
             offset += len(labels)
@@ -71,12 +75,14 @@ def prepare(out, device, manifest):
                 print("Training views", offset, "/", len(tokens), flush=True)
     finally:
         hook.remove()
-    if offset != len(tokens) or fingerprint(samples) != signature:
+    if offset != len(tokens) or fingerprint(training) != signature:
         raise RuntimeError("Training data changed during extraction")
     out.mkdir(parents=True, exist_ok=True)
     torch.save(dict(tokens=tokens, features=torch.cat(features), gps=torch.cat(gps),
                     counts=counts, signature=signature,
-                    source_count=len(samples)), out / "train_cache.pt")
+                    source_count=len(training), validation_count=len(validation),
+                    validation_seed=seed, validation_paths=validation_paths),
+              out / "train_cache.pt")
 
 
 def mine(features, gps, counts):
@@ -104,15 +110,23 @@ def metric_loss(a, p, n):
     return pull + push
 
 
-def finetune(out, device, epochs, batch_size, manifest):
-    torch.manual_seed(5190)
+def finetune(
+    out, device, epochs, batch_size, manifest,
+    validation_photos=0, seed=SPLIT_SEED,
+):
+    torch.manual_seed(seed)
     data = torch.load(out / "train_cache.pt", weights_only=True, mmap=True)
     samples = reference_samples(manifest)
-    counts = [view_count(s) for s in samples]
+    training, validation = split_samples(samples, validation_photos, seed)
+    counts = [view_count(sample) for sample in training]
+    validation_paths = [sample.image_path.as_posix() for sample in validation]
     if (
-        data["signature"] != fingerprint(samples)
+        data["signature"] != fingerprint(training)
         or data["counts"] != counts
-        or data.get("source_count") != len(samples)
+        or data.get("source_count") != len(training)
+        or data.get("validation_count") != len(validation)
+        or data.get("validation_seed") != seed
+        or data.get("validation_paths") != validation_paths
     ):
         raise ValueError("Training data changed. Run --prepare again.")
     tokens, frozen, gps = data["tokens"], data["features"], data["gps"]
@@ -169,8 +183,11 @@ def finetune(out, device, epochs, batch_size, manifest):
     out.mkdir(parents=True, exist_ok=True)
     torch.save(state, out / "model.pth")
     (out / "training.json").write_text(json.dumps(dict(
-        objective="contrastive", seed=5190, batch_size=batch_size, training_signature=data["signature"],
-        yaw_count=16, views=len(features), history=history), indent=2))
+        objective="contrastive", seed=seed, batch_size=batch_size,
+        training_signature=data["signature"], train_sources=len(training),
+        train_views=len(features),
+        validation=dict(count=len(validation), seed=seed, paths=validation_paths),
+        yaw_count=16, history=history), indent=2), encoding="utf-8")
     print("Saved", out / "model.pth", flush=True)
 
 
@@ -182,11 +199,16 @@ if __name__ == "__main__":
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--validation-photos", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=SPLIT_SEED)
     args = parser.parse_args()
-    if min(args.epochs, args.batch_size) < 1:
-        parser.error("Epochs and batch size must be positive")
+    if min(args.epochs, args.batch_size) < 1 or args.validation_photos < 0:
+        parser.error("Epochs and batch size must be positive; validation count nonnegative")
     torch.set_num_threads(6)
     if args.prepare:
-        prepare(args.out, args.device, args.manifest)
+        prepare(args.out, args.device, args.manifest, args.validation_photos, args.seed)
     else:
-        finetune(args.out, args.device, args.epochs, args.batch_size, args.manifest)
+        finetune(
+            args.out, args.device, args.epochs, args.batch_size, args.manifest,
+            args.validation_photos, args.seed,
+        )

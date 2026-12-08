@@ -1,14 +1,16 @@
 """Build a fixed 518px submission from the contrastive checkpoint."""
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
 
-from scripts.finetune import MANIFEST, OUT, reference_samples
+from scripts.finetune import MANIFEST, OUT, fingerprint, reference_samples
 from scripts.preprocess import training_batches, view_count
 from scripts.train import ROOT
 from submission.model import Model
+from scripts.validation import split_record
 
 
 @torch.inference_mode()
@@ -16,6 +18,13 @@ def build(manifest, checkpoint, output, device, batch_size):
     if output.resolve() == checkpoint.resolve():
         raise ValueError("The output must be separate from the training checkpoint")
     samples = reference_samples(manifest)
+    training_record_path = checkpoint.parent / "training.json"
+    if training_record_path.is_file():
+        training_record = json.loads(training_record_path.read_text(encoding="utf-8"))
+        if training_record.get("validation"):
+            samples, _ = split_record(samples, training_record["validation"])
+            if fingerprint(samples) != training_record.get("training_signature"):
+                raise ValueError("Training sources changed since the checkpoint was created")
     counts = torch.tensor([view_count(s) for s in samples])
     reference_count = int(counts.sum().item())
     source = torch.arange(len(samples)).repeat_interleave(counts)
