@@ -80,9 +80,7 @@ python -m scripts.finetune --out outputs/tuning --validation-sources 50
 python -m scripts.validation
 ```
 Selected panoramas are converted to 24 views with `tools/panorama_split.py`; one
-seeded random view is used for validation. Training keeps only the views at least
-90° away in yaw from that view (15 views with the current grid); the remaining views
-from that panorama are discarded.
+seeded random view is used for validation.
 
 Final run: train on all photos and panoramas.
 ```bash
@@ -127,3 +125,4 @@ During training, each panorama is split into 48 views on the fly, while each pho
 
 - `tools/panorama_split.py`: Saves perspective views from a panorama as JPEGs so you can visually check them.
 - `tools/extract_phone_gps.py`: Reads GPS coordinates from phone photo metadata.
+- `tools/check_manifest.py`: Verifies that the images and metadata in the manifest match the dataset. Run it with `python -m tools.check_manifest .\data\train.csv`.

@@ -19,12 +19,13 @@ def build(manifest, checkpoint, output, device, batch_size):
         raise ValueError("The output must be separate from the training checkpoint")
     samples = reference_samples(manifest)
     view_paths = {}
+    view_indices = {}
     counts = None
     training_record_path = checkpoint.parent / "training.json"
     if training_record_path.is_file():
         training_record = json.loads(training_record_path.read_text(encoding="utf-8"))
         if training_record.get("validation"):
-            samples, _, counts, view_paths = training_plan(
+            samples, _, counts, view_paths, view_indices = training_plan(
                 samples, training_record["validation"]
             )
             if fingerprint(samples) != training_record.get("training_signature"):
@@ -51,7 +52,7 @@ def build(manifest, checkpoint, output, device, batch_size):
     net.origin_degrees.copy_(state["origin_degrees"])
     net.to(device)
     offset = 0
-    for pixels, _ in training_batches(samples, batch_size, view_paths):
+    for pixels, _ in training_batches(samples, batch_size, view_paths, view_indices):
         end = offset + len(pixels)
         net.reference_features_518[offset:end].copy_(net.describe(pixels.to(device)))
         offset = end

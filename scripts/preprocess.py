@@ -119,7 +119,11 @@ def _sample_bilinear(pixels: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.nda
     return np.rint(upper * (1 - wy) + lower * wy).clip(0, 255).astype(np.uint8)
 
 
-def _views(sample: Sample, view_paths: Sequence[Path] | None = None) -> Iterator[np.ndarray]:
+def _views(
+    sample: Sample,
+    view_paths: Sequence[Path] | None = None,
+    view_indices: Sequence[int] | None = None,
+) -> Iterator[np.ndarray]:
     if view_paths is not None:
         for path in view_paths:
             with Image.open(path) as raw:
@@ -128,6 +132,8 @@ def _views(sample: Sample, view_paths: Sequence[Path] | None = None) -> Iterator
         return
     with Image.open(sample.image_path) as raw:
         if sample.image_type == "photo":
+            if view_indices is not None and 0 not in view_indices:
+                return
             rgb = ImageOps.exif_transpose(raw).convert("RGB")
             yield np.asarray(rgb.resize(IMAGE_SIZE, Image.Resampling.BICUBIC))
             return
@@ -138,7 +144,10 @@ def _views(sample: Sample, view_paths: Sequence[Path] | None = None) -> Iterator
         width, height = raw.size
         raw.draft("RGB", (width // 8, height // 8))
         pixels = np.asarray(raw.convert("RGB"))
-    for u, v in _projection_maps((pixels.shape[1], pixels.shape[0])):
+    selected = None if view_indices is None else set(view_indices)
+    for index, (u, v) in enumerate(_projection_maps((pixels.shape[1], pixels.shape[0]))):
+        if selected is not None and index not in selected:
+            continue
         portrait = Image.fromarray(_sample_bilinear(pixels, u, v))
         yield np.asarray(portrait.resize(IMAGE_SIZE, Image.Resampling.BICUBIC))
 
@@ -152,12 +161,17 @@ def training_batches(
     samples: Sequence[Sample],
     batch_size: int,
     view_paths: dict[Path, Sequence[Path]] | None = None,
+    view_indices: dict[Path, Sequence[int]] | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     if batch_size < 1:
         raise ValueError("Batch size must be positive")
     images, coordinates = [], []
     for sample in samples:
-        for view in _views(sample, (view_paths or {}).get(sample.image_path)):
+        for view in _views(
+            sample,
+            (view_paths or {}).get(sample.image_path),
+            (view_indices or {}).get(sample.image_path),
+        ):
             images.append(view)
             coordinates.append((sample.latitude, sample.longitude))
             if len(images) == batch_size:

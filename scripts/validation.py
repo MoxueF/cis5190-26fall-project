@@ -26,6 +26,8 @@ PANORAMA_PITCHES = (-15, 0, 15)
 PANORAMA_FOV = 53
 PANORAMA_VIEW_SIZE = (240, 320)
 OPPOSITE_HEMISPHERE_MIN_YAW_DEG = 90
+VALIDATION_TRAINING_IMAGE_FRACTION = 0.5
+VALIDATION_TRAINING_SAMPLE_SEED = 5190
 
 
 def split_samples(samples, validation_sources=0, seed=SPLIT_SEED):
@@ -65,7 +67,7 @@ def split_record(samples, validation_metadata):
 
 
 def training_plan(samples, validation_metadata):
-    """Build training views, keeping selected panoramas' opposite hemisphere."""
+    """Build training views and optionally sample half the 224px training images."""
     _, validation = split_record(samples, validation_metadata)
     items = validation_metadata.get("items")
     if not isinstance(items, list) or len(items) != len(validation):
@@ -108,7 +110,45 @@ def training_plan(samples, validation_metadata):
             counts_by_path[sample.image_path] = len(remaining)
             view_paths[sample.image_path] = remaining
     counts = [counts_by_path[sample.image_path] for sample in training]
-    return training, validation, counts, view_paths
+    view_indices = {}
+    if validation:
+        sampling = validation_metadata.get("training_sampling") or {
+            "fraction": VALIDATION_TRAINING_IMAGE_FRACTION,
+            "seed": VALIDATION_TRAINING_SAMPLE_SEED,
+        }
+        fraction = float(sampling["fraction"])
+        sampling_seed = int(sampling["seed"])
+        if fraction != VALIDATION_TRAINING_IMAGE_FRACTION:
+            raise ValueError("Validation training image fraction must remain 0.5")
+        total_views = sum(counts)
+        selected_global = set(
+            random.Random(sampling_seed).sample(
+                range(total_views), int(total_views * fraction)
+            )
+        )
+        sampled_training = []
+        sampled_counts = []
+        sampled_view_paths = {}
+        offset = 0
+        for sample, count in zip(training, counts):
+            local_indices = [
+                index for index in range(count) if offset + index in selected_global
+            ]
+            offset += count
+            if not local_indices:
+                continue
+            sampled_training.append(sample)
+            sampled_counts.append(len(local_indices))
+            if sample.image_path in view_paths:
+                sampled_view_paths[sample.image_path] = [
+                    view_paths[sample.image_path][index] for index in local_indices
+                ]
+            else:
+                view_indices[sample.image_path] = local_indices
+        training, counts, view_paths = (
+            sampled_training, sampled_counts, sampled_view_paths
+        )
+    return training, validation, counts, view_paths, view_indices
 
 
 def prepare_validation_views(samples, run_dir, seed=SPLIT_SEED):
@@ -241,7 +281,7 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
         raise ValueError("This checkpoint was trained without a validation split")
 
     all_samples = load_samples(manifest)
-    training, validation, training_counts, _ = training_plan(all_samples, split)
+    training, validation, training_counts, _, _ = training_plan(all_samples, split)
     from scripts.finetune import fingerprint
 
     if fingerprint(training) != training_record.get("training_signature"):
@@ -280,26 +320,13 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
         "within_25m_pct": 100 * sum(d <= 25 for d in distances) / len(distances),
         "within_50m_pct": 100 * sum(d <= 50 for d in distances) / len(distances),
     }
-    metrics["predictions"] = [
-        {
-            "source_path": sample.image_path.as_posix(),
-            "image_type": sample.image_type,
-            "validation_view": item,
-            "actual": target,
-            "predicted": prediction,
-            "distance_m": distance,
-        }
-        for sample, item, target, prediction, distance in zip(
-            validation, items, targets, predictions, distances
-        )
-    ]
     output = run_dir / "validation_results.json"
     output.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     for key, value in metrics.items():
-        if key not in {"predictions", "validation_sources", "validation_seed"}:
+        if key not in {"validation_sources", "validation_seed"}:
             suffix = "%" if key.endswith("_pct") else " m"
             print(f"{key}: {value:.2f}{suffix}")
-    print(f"Per-source results: {output}")
+    print(f"Validation results: {output}")
     return metrics
 
 
