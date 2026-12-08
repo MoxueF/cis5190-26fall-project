@@ -119,7 +119,13 @@ def _sample_bilinear(pixels: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.nda
     return np.rint(upper * (1 - wy) + lower * wy).clip(0, 255).astype(np.uint8)
 
 
-def _views(sample: Sample) -> Iterator[np.ndarray]:
+def _views(sample: Sample, view_paths: Sequence[Path] | None = None) -> Iterator[np.ndarray]:
+    if view_paths is not None:
+        for path in view_paths:
+            with Image.open(path) as raw:
+                rgb = ImageOps.exif_transpose(raw).convert("RGB")
+                yield np.asarray(rgb.resize(IMAGE_SIZE, Image.Resampling.BICUBIC))
+        return
     with Image.open(sample.image_path) as raw:
         if sample.image_type == "photo":
             rgb = ImageOps.exif_transpose(raw).convert("RGB")
@@ -143,13 +149,15 @@ def _batch(images, coordinates) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def training_batches(
-    samples: Sequence[Sample], batch_size: int
+    samples: Sequence[Sample],
+    batch_size: int,
+    view_paths: dict[Path, Sequence[Path]] | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     if batch_size < 1:
         raise ValueError("Batch size must be positive")
     images, coordinates = [], []
     for sample in samples:
-        for view in _views(sample):
+        for view in _views(sample, (view_paths or {}).get(sample.image_path)):
             images.append(view)
             coordinates.append((sample.latitude, sample.longitude))
             if len(images) == batch_size:

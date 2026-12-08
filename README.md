@@ -79,8 +79,10 @@ python -m scripts.finetune --prepare --out outputs/tuning --validation-sources 5
 python -m scripts.finetune --out outputs/tuning --validation-sources 50
 python -m scripts.validation
 ```
-Held-out panoramas are converted to 24 views with `tools/panorama_split.py`; one
-seeded random view is used for validation. The complete source stays out of training.
+Selected panoramas are converted to 24 views with `tools/panorama_split.py`; one
+seeded random view is used for validation. Training keeps only the views at least
+90° away in yaw from that view (15 views with the current grid); the remaining views
+from that panorama are discarded.
 
 Final run: train on all photos and panoramas.
 ```bash

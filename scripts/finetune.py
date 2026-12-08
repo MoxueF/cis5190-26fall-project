@@ -9,14 +9,18 @@ import torch
 
 if __package__:
     from .model import Model, load_encoder
-    from .preprocess import load_samples, training_batches, view_count
+    from .preprocess import load_samples, training_batches
     from .train import ROOT, fit_head
-    from .validation import SPLIT_SEED, prepare_validation_views, split_samples
+    from .validation import (
+        SPLIT_SEED, prepare_validation_views, split_samples, training_plan,
+    )
 else:
     from model import Model, load_encoder
-    from preprocess import load_samples, training_batches, view_count
+    from preprocess import load_samples, training_batches
     from train import ROOT, fit_head
-    from validation import SPLIT_SEED, prepare_validation_views, split_samples
+    from validation import (
+        SPLIT_SEED, prepare_validation_views, split_samples, training_plan,
+    )
 
 MANIFEST = ROOT / "data/train.csv"
 OUT = ROOT / "outputs/final"
@@ -53,12 +57,14 @@ def fingerprint(samples):
 @torch.no_grad()
 def prepare(out, device, manifest, validation_sources=0, seed=SPLIT_SEED):
     samples = reference_samples(manifest)
-    training, validation = split_samples(samples, validation_sources, seed)
-    signature = fingerprint(training)
-    validation_signature = fingerprint(validation)
-    counts = [view_count(sample) for sample in training]
+    _, validation = split_samples(samples, validation_sources, seed)
     validation_paths = [sample.image_path.as_posix() for sample in validation]
     validation_items = prepare_validation_views(validation, out, seed) if validation else []
+    validation_record = dict(count=len(validation), seed=seed,
+                             paths=validation_paths, items=validation_items)
+    training, validation, counts, view_paths = training_plan(samples, validation_record)
+    signature = fingerprint(training)
+    validation_signature = fingerprint(validation)
     net = Model(encoder=load_encoder()).to(device)
     tokens = torch.empty(sum(counts), 257, 768)
     offset = 0
@@ -69,7 +75,7 @@ def prepare(out, device, manifest, validation_sources=0, seed=SPLIT_SEED):
     hook = net.encoder.backbone["model"].blocks[-1].register_forward_pre_hook(capture)
     features, gps = [], []
     try:
-        for pixels, labels in training_batches(training, 8):
+        for pixels, labels in training_batches(training, 8, view_paths):
             features.append(net.encode(pixels).cpu())
             gps.append(labels)
             offset += len(labels)
@@ -89,7 +95,12 @@ def prepare(out, device, manifest, validation_sources=0, seed=SPLIT_SEED):
                     validation_signature=validation_signature,
                     source_count=len(training), validation_count=len(validation),
                     validation_seed=seed, validation_paths=validation_paths,
-                    validation_items=validation_items),
+                    validation_items=validation_items,
+                    training_counts=counts,
+                    training_view_paths={
+                        path.as_posix(): [view.as_posix() for view in paths]
+                        for path, paths in view_paths.items()
+                    }),
               out / "train_cache.pt")
 
 
@@ -125,14 +136,17 @@ def finetune(
     torch.manual_seed(seed)
     data = torch.load(out / "train_cache.pt", weights_only=True, mmap=True)
     samples = reference_samples(manifest)
-    training, validation = split_samples(samples, validation_sources, seed)
-    counts = [view_count(sample) for sample in training]
+    _, validation = split_samples(samples, validation_sources, seed)
     validation_paths = [sample.image_path.as_posix() for sample in validation]
+    validation_record = dict(count=len(validation), seed=seed,
+                             paths=validation_paths,
+                             items=data.get("validation_items", []))
+    training, validation, counts, view_paths = training_plan(samples, validation_record)
     validation_signature = fingerprint(validation)
     if (
         data["signature"] != fingerprint(training)
         or data.get("validation_signature") != validation_signature
-        or data["counts"] != counts
+        or data.get("training_counts") != counts
         or data.get("source_count") != len(training)
         or data.get("validation_count") != len(validation)
         or data.get("validation_seed") != seed
@@ -141,6 +155,11 @@ def finetune(
     ):
         raise ValueError("Training data changed. Run --prepare again.")
     tokens, frozen, gps = data["tokens"], data["features"], data["gps"]
+    if {
+        path.as_posix(): [view.as_posix() for view in paths]
+        for path, paths in view_paths.items()
+    } != data.get("training_view_paths", {}):
+        raise ValueError("Training panorama views changed. Run --prepare again.")
     net = Model(encoder=load_encoder()).to(device)
     dino = net.encoder.backbone["model"]
     # Keep SALAD dropout off so each triplet uses the same metric as inference.
@@ -219,7 +238,10 @@ if __name__ == "__main__":
         dest="validation_sources",
         type=int,
         default=0,
-        help="Hold out this many complete source images (photos or panoramas).",
+        help=(
+            "Select this many sources for validation; selected panoramas also "
+            "contribute opposite-hemisphere views to training."
+        ),
     )
     parser.add_argument("--seed", type=int, default=SPLIT_SEED)
     args = parser.parse_args()

@@ -1,4 +1,4 @@
-"""Hold out source images and score one 224px query per validation source."""
+"""Split sources and score one 224px query per validation source."""
 
 import argparse
 import csv
@@ -25,6 +25,7 @@ PANORAMA_YAW_COUNT = 8
 PANORAMA_PITCHES = (-15, 0, 15)
 PANORAMA_FOV = 53
 PANORAMA_VIEW_SIZE = (240, 320)
+OPPOSITE_HEMISPHERE_MIN_YAW_DEG = 90
 
 
 def split_samples(samples, validation_sources=0, seed=SPLIT_SEED):
@@ -61,6 +62,53 @@ def split_record(samples, validation_metadata):
             "prepare and train again"
         )
     return training, validation
+
+
+def training_plan(samples, validation_metadata):
+    """Build training views, keeping selected panoramas' opposite hemisphere."""
+    _, validation = split_record(samples, validation_metadata)
+    items = validation_metadata.get("items")
+    if not isinstance(items, list) or len(items) != len(validation):
+        raise ValueError("Selected validation views are missing from training.json")
+    item_by_path = {item["source_path"]: item for item in items}
+    training = []
+    counts_by_path = {}
+    view_paths = {}
+    for sample in samples:
+        source_path = sample.image_path.as_posix()
+        item = item_by_path.get(source_path)
+        if item is None:
+            training.append(sample)
+            counts_by_path[sample.image_path] = view_count(sample)
+        elif sample.image_type == "panorama":
+            candidates = item.get("candidate_views", [])
+            selected_index = item.get("view_index")
+            if len(candidates) != 24 or not isinstance(selected_index, int):
+                raise ValueError(f"Invalid panorama validation views for {source_path}")
+            if not 0 <= selected_index < len(candidates):
+                raise ValueError(f"Invalid selected panorama view for {source_path}")
+            selected_yaw = float(item["yaw_deg"])
+            remaining = []
+            for index, candidate in enumerate(candidates):
+                if index == selected_index:
+                    continue
+                yaw_delta = abs(float(candidate["yaw_deg"]) - selected_yaw) % 360
+                yaw_distance = min(yaw_delta, 360 - yaw_delta)
+                if yaw_distance >= OPPOSITE_HEMISPHERE_MIN_YAW_DEG:
+                    remaining.append(Path(candidate["image_path"]))
+            if not remaining:
+                raise ValueError(f"No opposite-hemisphere views found for {source_path}")
+            selected_path = Path(item["image_path"]).resolve().as_posix()
+            if (
+                selected_path
+                != Path(candidates[selected_index]["image_path"]).resolve().as_posix()
+            ):
+                raise ValueError(f"Selected panorama view does not match its candidates: {source_path}")
+            training.append(sample)
+            counts_by_path[sample.image_path] = len(remaining)
+            view_paths[sample.image_path] = remaining
+    counts = [counts_by_path[sample.image_path] for sample in training]
+    return training, validation, counts, view_paths
 
 
 def prepare_validation_views(samples, run_dir, seed=SPLIT_SEED):
@@ -117,14 +165,23 @@ def prepare_validation_views(samples, run_dir, seed=SPLIT_SEED):
         )
         view_index = random.Random(item_seed).randrange(len(views))
         selected = views[view_index]
+        candidate_views = [
+            dict(
+                image_path=(source_output / view["view_image"]).resolve().as_posix(),
+                yaw_deg=float(view["yaw_deg"]),
+                pitch_deg=float(view["pitch_deg"]),
+            )
+            for view in views
+        ]
         items.append(
             dict(
                 source_path=source_path,
                 image_type="panorama",
-                image_path=(source_output / selected["view_image"]).resolve().as_posix(),
+                image_path=candidate_views[view_index]["image_path"],
                 view_index=view_index,
                 yaw_deg=float(selected["yaw_deg"]),
                 pitch_deg=float(selected["pitch_deg"]),
+                candidate_views=candidate_views,
             )
         )
     return items
@@ -184,7 +241,7 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
         raise ValueError("This checkpoint was trained without a validation split")
 
     all_samples = load_samples(manifest)
-    training, validation = split_record(all_samples, split)
+    training, validation, training_counts, _ = training_plan(all_samples, split)
     from scripts.finetune import fingerprint
 
     if fingerprint(training) != training_record.get("training_signature"):
@@ -196,7 +253,7 @@ def evaluate(manifest, run_dir, checkpoint, device, batch_size):
         raise ValueError("Selected validation views are missing from training.json")
 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
-    expected_views = sum(view_count(sample) for sample in training)
+    expected_views = sum(training_counts)
     if len(state["reference_features"]) != expected_views:
         raise ValueError(
             "Checkpoint reference bank does not match the training split; "
